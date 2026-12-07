@@ -81,7 +81,7 @@ Creates a Rolldown plugin that strips the trailing `export { ... };` statement f
 | --- | --- | --- | --- |
 | `outputFileName` | `string` | Yes | The output chunk file name in the bundle (e.g. `'out.js'` when `output.file` is `'dist/out.js'`). |
 
-**Returns:** `RolldownPlugin`
+**Returns:** `RemoveExportPlugin` (compatible with Rolldown and Rollup `Plugin`)
 
 #### Notes
 
