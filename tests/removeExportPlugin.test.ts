@@ -215,6 +215,34 @@ describe('removeExportPlugin', () => {
     }
   });
 
+  it('非ESM出力（例: CJS + トップレベル return）は解析せずそのまま通過させる', async () => {
+    const bundle = await rolldown({
+      input: 'virtual:entry',
+      plugins: [
+        {
+          name: 'virtual-entry',
+          resolveId(id) {
+            if (id === 'virtual:entry') return id;
+          },
+          load(id) {
+            if (id === 'virtual:entry') {
+              return 'export const a = 1;';
+            }
+          },
+        },
+        removeExportPlugin('out.js'),
+      ],
+    });
+    const { output } = await bundle.generate({
+      format: 'cjs',
+      footer: 'return;',
+      entryFileNames: 'out.js',
+    });
+
+    expect(output[0].code).toContain('exports.a = a;');
+    expect(output[0].code).toContain('return;');
+  });
+
   it('対象のチャンクが見つからない場合はエラーログを出して処理を中断する', () => {
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const outputBundle = {};

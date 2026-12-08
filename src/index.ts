@@ -138,11 +138,28 @@ function removeTrailingExport(
   return removeTrailingExportByScan(code);
 }
 
+const ESM_FORMATS = new Set(['es', 'esm', 'module']);
+
+function isNonEsmOutput(outputOptions: unknown): boolean {
+  if (
+    typeof outputOptions === 'object' &&
+    outputOptions !== null &&
+    'format' in outputOptions &&
+    typeof (outputOptions as { format?: unknown }).format === 'string'
+  ) {
+    return !ESM_FORMATS.has((outputOptions as { format: string }).format);
+  }
+  return false;
+}
+
 export const removeExportPlugin = (
   outputFileName: string,
 ): RemoveExportPlugin => ({
   name: 'remove-export',
-  generateBundle(_outputOptions, outputBundle) {
+  generateBundle(outputOptions, outputBundle) {
+    if (isNonEsmOutput(outputOptions)) {
+      return;
+    }
     const chunk = outputBundle[outputFileName];
     if (
       typeof chunk !== 'object' ||
