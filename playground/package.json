@@ -1,20 +1,16 @@
 {
   "name": "playground",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "private": true,
+  "type": "module",
   "scripts": {
-    "build": "rolldown -c"
+    "build": "rolldown -c",
+    "typecheck": "tsc --noEmit"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
-  "packageManager": "pnpm@10.12.4",
+  "dependencies": {
+    "rolldown-plugin-remove-export": "workspace:*"
+  },
   "devDependencies": {
     "rolldown": "^1.4.0",
     "typescript": "^5.9.3"
-  },
-  "dependencies": {
-    "rolldown-plugin-remove-export": "link:.."
   }
 }
