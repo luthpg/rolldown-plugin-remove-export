@@ -1,6 +1,6 @@
 {
   "name": "rolldown-plugin-remove-export",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "A Rolldown/Rollup plugin to remove trailing export statements from a bundled file",
   "keywords": [
     "rolldown",
