@@ -21,21 +21,22 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write # Required for npm Trusted Publishing (OIDC) and provenance
 
     steps:
       - name: Checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        uses: pnpm/action-setup@v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -84,7 +85,7 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run || false }}
         run: |
           PKG_VERSION=$(node -p "require('./package.json').version")
-          PUBLISH_ARGS=(--provenance --access public)
+          PUBLISH_ARGS=(--provenance --access public --ignore-scripts)
           if [[ "$PKG_VERSION" == *-* ]]; then
             PUBLISH_ARGS+=(--tag next)
           fi
