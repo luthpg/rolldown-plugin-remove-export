@@ -688,30 +688,174 @@ describe('removeExportPlugin', () => {
   });
 
   describe('Rollup 互換テスト', () => {
-    it('Rollup 実バンドルでゼロコンフィグ・sourcemap・onMissing が正しく動作する', async () => {
-      const bundle = await rollup({
+    it('Rollup 実バンドルでゼロコンフィグ・sourcemap（true / inline）の VLQ 整合性を保持して export を削除する', async () => {
+      const source = [
+        'export function greet(name) {',
+        '  const message = "Hello, " + name;',
+        '  return message;',
+        '}',
+      ].join('\n');
+
+      for (const sourcemap of [true, 'inline'] as const) {
+        const baselineBundle = await rollup({
+          input: 'virtual:entry',
+          plugins: [createVirtualPlugin({ 'virtual:entry': source })],
+        });
+        const baseline = await baselineBundle.generate({
+          format: 'es',
+          entryFileNames: 'out.js',
+          sourcemap,
+        });
+
+        const bundle = await rollup({
+          input: 'virtual:entry',
+          plugins: [
+            createVirtualPlugin({ 'virtual:entry': source }),
+            removeExportPlugin(),
+          ],
+        });
+        const { output } = await bundle.generate({
+          format: 'es',
+          entryFileNames: 'out.js',
+          sourcemap,
+        });
+
+        const chunk = output[0];
+        const baselineChunk = baseline.output[0];
+        expect(chunk.code).toContain('function greet(name)');
+        expect(chunk.code).not.toMatch(/export\s*\{/);
+        expect(() => new Function(chunk.code)).not.toThrow();
+
+        if (sourcemap === true) {
+          expect(chunk.code).toContain('//# sourceMappingURL=out.js.map');
+          expect(chunk.map?.version).toBe(3);
+          expect(decodeVlqMappings(chunk.map?.mappings ?? '')).toEqual(
+            decodeVlqMappings(baselineChunk.map?.mappings ?? ''),
+          );
+        } else {
+          const match = chunk.code.match(
+            /\/\/# sourceMappingURL=data:application\/json;charset=utf-8;base64,([A-Za-z0-9+/=]+)/,
+          );
+          const baseMatch = baselineChunk.code.match(
+            /\/\/# sourceMappingURL=data:application\/json;charset=utf-8;base64,([A-Za-z0-9+/=]+)/,
+          );
+          expect(match).not.toBeNull();
+          expect(baseMatch).not.toBeNull();
+          const map = JSON.parse(
+            Buffer.from(match?.[1] ?? '', 'base64').toString('utf8'),
+          ) as { version: number; mappings: string };
+          const baseMap = JSON.parse(
+            Buffer.from(baseMatch?.[1] ?? '', 'base64').toString('utf8'),
+          ) as { version: number; mappings: string };
+          expect(map.version).toBe(3);
+          expect(decodeVlqMappings(map.mappings)).toEqual(
+            decodeVlqMappings(baseMap.mappings),
+          );
+        }
+      }
+    });
+
+    it('Rollup 複数エントリ・共有チャンク構成でエントリチャンクのみ削除し、target 絞り込みも動作する', async () => {
+      const modules = {
+        'virtual:shared': 'export function sharedHelper() { return 42; }',
+        'virtual:a':
+          'import { sharedHelper } from "virtual:shared"; export function runA() { return sharedHelper(); }',
+        'virtual:b':
+          'import { sharedHelper } from "virtual:shared"; export function runB() { return sharedHelper() + 1; }',
+      };
+
+      const zeroConfigBundle = await rollup({
+        input: { entryA: 'virtual:a', entryB: 'virtual:b' },
+        plugins: [createVirtualPlugin(modules), removeExportPlugin()],
+      });
+      const zeroConfigOut = await zeroConfigBundle.generate({
+        format: 'es',
+        entryFileNames: '[name].js',
+        chunkFileNames: 'shared-[name].js',
+      });
+
+      const entryChunks = zeroConfigOut.output.filter(
+        (item) => item.type === 'chunk' && item.isEntry,
+      );
+      const sharedChunks = zeroConfigOut.output.filter(
+        (item) => item.type === 'chunk' && !item.isEntry,
+      );
+      expect(entryChunks).toHaveLength(2);
+      for (const chunk of entryChunks) {
+        if (chunk.type === 'chunk') {
+          expect(chunk.code).not.toMatch(/export\s*\{/);
+        }
+      }
+      expect(sharedChunks.length).toBeGreaterThanOrEqual(1);
+      for (const chunk of sharedChunks) {
+        if (chunk.type === 'chunk') {
+          expect(chunk.code).toMatch(/export\s*\{/);
+        }
+      }
+
+      const targetedBundle = await rollup({
+        input: { entryA: 'virtual:a', entryB: 'virtual:b' },
+        plugins: [
+          createVirtualPlugin({
+            'virtual:a': 'export function runA() { return 1; }',
+            'virtual:b': 'export function runB() { return 2; }',
+          }),
+          removeExportPlugin({ target: 'entryA.js' }),
+        ],
+      });
+      const targetedOut = await targetedBundle.generate({
+        format: 'es',
+        entryFileNames: '[name].js',
+      });
+      const chunkA = targetedOut.output.find((i) => i.fileName === 'entryA.js');
+      const chunkB = targetedOut.output.find((i) => i.fileName === 'entryB.js');
+      expect(chunkA?.type === 'chunk' && chunkA.code).not.toMatch(
+        /export\s*\{/,
+      );
+      expect(chunkB?.type === 'chunk' && chunkB.code).toMatch(/export\s*\{/);
+    });
+
+    it('Rollup で文字列内 export・引用符付き export・ライセンスコメント footer・非ESM出力を正しく扱う', async () => {
+      const edgeBundle = await rollup({
         input: 'virtual:entry',
         plugins: [
           createVirtualPlugin({
-            'virtual:entry':
-              'export function greet(name) { return "Hello, " + name; }',
+            'virtual:entry': [
+              '/*! @license MIT */',
+              'const msg = "こんにちは🚀export {";',
+              'export { msg, msg as "a}b" };',
+            ].join('\n'),
           }),
           removeExportPlugin(),
         ],
       });
-      const { output } = await bundle.generate({
+      const edgeOut = await edgeBundle.generate({
         format: 'es',
         entryFileNames: 'out.js',
-        sourcemap: true,
+        footer: '/*! @license Footer */',
       });
+      const code = edgeOut.output[0].code;
+      expect(code).toContain('こんにちは🚀export {');
+      expect(code).toContain('@license MIT');
+      expect(code).toContain('@license Footer');
+      expect(code).not.toMatch(/export\s*\{[^}]*msg/);
+      expect(() => new Function(code)).not.toThrow();
 
-      const chunk = output[0];
-      expect(chunk.code).toContain('function greet(name)');
-      expect(chunk.code).not.toMatch(/export\s*\{/);
-      expect(chunk.code).toContain('//# sourceMappingURL=out.js.map');
-      expect(chunk.map?.version).toBe(3);
+      const cjsBundle = await rollup({
+        input: 'virtual:entry',
+        plugins: [
+          createVirtualPlugin({ 'virtual:entry': 'export const a = 1;' }),
+          removeExportPlugin(),
+        ],
+      });
+      const cjsOut = await cjsBundle.generate({
+        format: 'cjs',
+        entryFileNames: 'out.js',
+      });
+      expect(cjsOut.output[0].code).toContain('exports.a = a;');
+    });
 
-      // Rollup の onwarn 連携
+    it('Rollup で onMissing（warn / error / ignore）が PluginContext と連携して動作する', async () => {
       const warnings: string[] = [];
       const warnBundle = await rollup({
         input: 'virtual:entry',
@@ -728,7 +872,6 @@ describe('removeExportPlugin', () => {
         true,
       );
 
-      // Rollup の this.error 連携
       const errBundle = await rollup({
         input: 'virtual:entry',
         plugins: [
@@ -739,6 +882,20 @@ describe('removeExportPlugin', () => {
       await expect(
         errBundle.generate({ format: 'es', entryFileNames: 'out.js' }),
       ).rejects.toThrow(/chunk not found: nope\.js/);
+
+      const ignoredWarnings: string[] = [];
+      const ignoreBundle = await rollup({
+        input: 'virtual:entry',
+        onwarn(warning) {
+          ignoredWarnings.push(warning.message);
+        },
+        plugins: [
+          createVirtualPlugin({ 'virtual:entry': 'export const x = 1;' }),
+          removeExportPlugin({ target: 'nope.js', onMissing: 'ignore' }),
+        ],
+      });
+      await ignoreBundle.generate({ format: 'es', entryFileNames: 'out.js' });
+      expect(ignoredWarnings).toHaveLength(0);
     });
   });
 
