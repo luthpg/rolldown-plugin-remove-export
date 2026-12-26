@@ -1,52 +1,132 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import {
   type OutputChunk,
   type Plugin,
   type RolldownPlugin,
   rolldown,
 } from 'rolldown';
+import { type Plugin as RollupPlugin, rollup } from 'rollup';
 import { describe, expect, it, vi } from 'vitest';
-import { removeExportPlugin } from '../src/index.js';
+import {
+  type OnMissingBehavior,
+  type RemoveExportPlugin,
+  type RemoveExportPluginOptions,
+  removeExportPlugin,
+} from '../src/index.js';
+
+const VLQ_CHARS =
+  'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const VLQ_MAP = new Map(VLQ_CHARS.split('').map((ch, idx) => [ch, idx]));
+
+interface DecodedMapping {
+  generatedLine: number;
+  generatedColumn: number;
+  sourceIndex: number;
+  originalLine: number;
+  originalColumn: number;
+}
+
+function decodeVlqMappings(mappings: string): DecodedMapping[] {
+  const result: DecodedMapping[] = [];
+  let sourceIndex = 0;
+  let originalLine = 0;
+  let originalColumn = 0;
+
+  const lines = mappings.split(';');
+  for (let generatedLine = 0; generatedLine < lines.length; generatedLine++) {
+    const line = lines[generatedLine];
+    if (!line) continue;
+    let generatedColumn = 0;
+
+    for (const segment of line.split(',')) {
+      if (!segment) continue;
+      const values: number[] = [];
+      let i = 0;
+      while (i < segment.length) {
+        let value = 0;
+        let shift = 0;
+        let continuation = true;
+        while (continuation) {
+          const digit = VLQ_MAP.get(segment[i++]);
+          if (digit === undefined) {
+            throw new Error(`Invalid VLQ char in segment: ${segment}`);
+          }
+          continuation = (digit & 32) !== 0;
+          value += (digit & 31) << shift;
+          shift += 5;
+        }
+        const isNegative = (value & 1) === 1;
+        const shifted = value >> 1;
+        values.push(isNegative ? -shifted : shifted);
+      }
+
+      generatedColumn += values[0];
+      if (values.length >= 4) {
+        sourceIndex += values[1];
+        originalLine += values[2];
+        originalColumn += values[3];
+        result.push({
+          generatedLine,
+          generatedColumn,
+          sourceIndex,
+          originalLine,
+          originalColumn,
+        });
+      }
+    }
+  }
+  return result;
+}
+
+function createVirtualPlugin(modules: Record<string, string>) {
+  return {
+    name: 'virtual-modules',
+    resolveId(id: string) {
+      if (Object.hasOwn(modules, id)) return id;
+    },
+    load(id: string) {
+      if (Object.hasOwn(modules, id)) return modules[id];
+    },
+  };
+}
 
 describe('removeExportPlugin', () => {
-  it('transpiledコメントとエクスポート削除が行われる', () => {
-    // モックのoutputBundle
+  it('ゼロコンフィグでモック outputBundle の末尾 export を削除し、Rolldown/Rollup の型と互換性がある', () => {
     const codeBefore = `const a = 1;\n//#endregion\nexport { a };`;
     const chunk: OutputChunk = {
+      type: 'chunk',
+      isEntry: true,
       code: codeBefore,
       fileName: 'out.js',
-      // OutputChunkの他の必須プロパティは適宜追加
     } as any;
     const outputBundle = { 'out.js': chunk };
 
-    // プラグインのgenerateBundle呼び出し
-    const plugin: Plugin = removeExportPlugin('out.js');
-    const rolldownPlugin: RolldownPlugin = removeExportPlugin('out.js');
+    const plugin: RemoveExportPlugin = removeExportPlugin();
+    const rolldownPlugin: Plugin = plugin;
+    const rolldownPluginUnion: RolldownPlugin = plugin;
+    const rollupPlugin: RollupPlugin = plugin;
     expect(rolldownPlugin.name).toBe('remove-export');
-    typeof plugin?.generateBundle === 'function' &&
-      // @ts-expect-error
-      plugin.generateBundle({}, outputBundle);
+    expect(rolldownPluginUnion.name).toBe('remove-export');
+    expect(rollupPlugin.name).toBe('remove-export');
 
-    // 結果検証
+    plugin.generateBundle({}, outputBundle);
+
     expect(chunk.code).not.toContain('export { a }');
     expect(chunk.code).toContain('const a = 1;');
   });
 
-  it('Rolldown 1.x のバンドル出力から末尾の export を削除する', async () => {
+  it('Rolldown 1.x のバンドル出力から引数なしで末尾の export を削除する', async () => {
     const bundle = await rolldown({
       input: 'virtual:entry',
       plugins: [
-        {
-          name: 'virtual-entry',
-          resolveId(id) {
-            if (id === 'virtual:entry') return id;
-          },
-          load(id) {
-            if (id === 'virtual:entry') {
-              return 'export function myFunction() { console.log("Hello, world!"); }';
-            }
-          },
-        },
-        removeExportPlugin('out.js'),
+        createVirtualPlugin({
+          'virtual:entry':
+            'export function myFunction() { console.log("Hello, world!"); }',
+        }),
+        removeExportPlugin(),
       ],
     });
     const { output } = await bundle.generate({
@@ -57,22 +137,84 @@ describe('removeExportPlugin', () => {
     expect(output[0].code).not.toContain('export {');
   });
 
+  it('複数エントリ・共有チャンク構成でエントリチャンクのみ export を削除し、共有チャンクの export は保持する', async () => {
+    const bundle = await rolldown({
+      input: {
+        entryA: 'virtual:a',
+        entryB: 'virtual:b',
+      },
+      plugins: [
+        createVirtualPlugin({
+          'virtual:shared': 'export function sharedHelper() { return 42; }',
+          'virtual:a':
+            'import { sharedHelper } from "virtual:shared"; export function runA() { return sharedHelper(); }',
+          'virtual:b':
+            'import { sharedHelper } from "virtual:shared"; export function runB() { return sharedHelper() + 1; }',
+        }),
+        removeExportPlugin(),
+      ],
+    });
+    const { output } = await bundle.generate({
+      entryFileNames: '[name].js',
+      chunkFileNames: 'shared-[name].js',
+    });
+
+    const entryChunks = output.filter(
+      (item): item is OutputChunk => item.type === 'chunk' && item.isEntry,
+    );
+    const sharedChunks = output.filter(
+      (item): item is OutputChunk => item.type === 'chunk' && !item.isEntry,
+    );
+
+    expect(entryChunks).toHaveLength(2);
+    for (const chunk of entryChunks) {
+      expect(chunk.code).not.toMatch(/export\s*\{/);
+    }
+    expect(sharedChunks.length).toBeGreaterThanOrEqual(1);
+    for (const chunk of sharedChunks) {
+      expect(chunk.code).toMatch(/export\s*\{/);
+    }
+  });
+
+  it('target オプションを指定した場合は該当チャンクのみ export を削除する', async () => {
+    const bundle = await rolldown({
+      input: {
+        entryA: 'virtual:a',
+        entryB: 'virtual:b',
+      },
+      plugins: [
+        createVirtualPlugin({
+          'virtual:a': 'export function runA() { return 1; }',
+          'virtual:b': 'export function runB() { return 2; }',
+        }),
+        removeExportPlugin({ target: 'entryA.js' }),
+      ],
+    });
+    const { output } = await bundle.generate({
+      entryFileNames: '[name].js',
+    });
+
+    const chunkA = output.find((item) => item.fileName === 'entryA.js') as
+      | OutputChunk
+      | undefined;
+    const chunkB = output.find((item) => item.fileName === 'entryB.js') as
+      | OutputChunk
+      | undefined;
+
+    expect(chunkA?.code).toContain('function runA()');
+    expect(chunkA?.code).not.toMatch(/export\s*\{/);
+    expect(chunkB?.code).toMatch(/export\s*\{/);
+  });
+
   it('minify: true のバンドル出力から末尾の export を削除する', async () => {
     const bundle = await rolldown({
       input: 'virtual:entry',
       plugins: [
-        {
-          name: 'virtual-entry',
-          resolveId(id) {
-            if (id === 'virtual:entry') return id;
-          },
-          load(id) {
-            if (id === 'virtual:entry') {
-              return 'export function foo() { return 1; } export const bar = 2;';
-            }
-          },
-        },
-        removeExportPlugin('out.js'),
+        createVirtualPlugin({
+          'virtual:entry':
+            'export function foo() { return 1; } export const bar = 2;',
+        }),
+        removeExportPlugin(),
       ],
     });
     const { output } = await bundle.generate({
@@ -84,32 +226,106 @@ describe('removeExportPlugin', () => {
     expect(output[0].code).not.toMatch(/export\s*\{/);
   });
 
-  it('sourcemap: true の場合は sourceMappingURL コメントを保持して export を削除する', async () => {
-    const bundle = await rolldown({
-      input: 'virtual:entry',
-      plugins: [
-        {
-          name: 'virtual-entry',
-          resolveId(id) {
-            if (id === 'virtual:entry') return id;
-          },
-          load(id) {
-            if (id === 'virtual:entry') {
-              return 'export function foo() { return 1; }';
-            }
-          },
-        },
-        removeExportPlugin('out.js'),
-      ],
-    });
-    const { output } = await bundle.generate({
-      entryFileNames: 'out.js',
-      sourcemap: true,
-    });
+  it('sourcemap: true / inline（通常・minify）で sourceMappingURL と SourceMap v3 JSON・VLQ マッピング整合性を保持する', async () => {
+    const source = [
+      'export function alpha(x) {',
+      '  const value = x + 10;',
+      '  return value * 2;',
+      '}',
+      'export function beta(y) {',
+      '  return alpha(y) + 1;',
+      '}',
+    ].join('\n');
 
-    expect(output[0].code).toContain('function foo()');
-    expect(output[0].code).not.toContain('export {');
-    expect(output[0].code).toContain('//# sourceMappingURL=out.js.map');
+    for (const minify of [false, true]) {
+      for (const sourcemap of [true, 'inline'] as const) {
+        const baselineBundle = await rolldown({
+          input: 'virtual:entry',
+          plugins: [createVirtualPlugin({ 'virtual:entry': source })],
+        });
+        const baseline = await baselineBundle.generate({
+          entryFileNames: 'out.js',
+          minify,
+          sourcemap,
+        });
+
+        const pluginBundle = await rolldown({
+          input: 'virtual:entry',
+          plugins: [
+            createVirtualPlugin({ 'virtual:entry': source }),
+            removeExportPlugin(),
+          ],
+        });
+        const actual = await pluginBundle.generate({
+          entryFileNames: 'out.js',
+          minify,
+          sourcemap,
+        });
+
+        const actualChunk = actual.output[0];
+        const baselineChunk = baseline.output[0];
+        expect(actualChunk.code).not.toMatch(/export\s*\{/);
+
+        let rawMap: {
+          version: number;
+          sources: string[];
+          mappings: string;
+        };
+        let baselineMap: {
+          version: number;
+          sources: string[];
+          mappings: string;
+        };
+
+        if (sourcemap === true) {
+          expect(actualChunk.code).toContain('//# sourceMappingURL=out.js.map');
+          const mapAsset = actual.output.find(
+            (item) => item.fileName === 'out.js.map',
+          );
+          const baseMapAsset = baseline.output.find(
+            (item) => item.fileName === 'out.js.map',
+          );
+          expect(mapAsset?.type).toBe('asset');
+          rawMap = JSON.parse(String((mapAsset as { source: string }).source));
+          baselineMap = JSON.parse(
+            String((baseMapAsset as { source: string }).source),
+          );
+        } else {
+          const match = actualChunk.code.match(
+            /\/\/# sourceMappingURL=data:application\/json;charset=utf-8;base64,([A-Za-z0-9+/=]+)/,
+          );
+          const baseMatch = baselineChunk.code.match(
+            /\/\/# sourceMappingURL=data:application\/json;charset=utf-8;base64,([A-Za-z0-9+/=]+)/,
+          );
+          expect(match).not.toBeNull();
+          expect(baseMatch).not.toBeNull();
+          rawMap = JSON.parse(
+            Buffer.from(match?.[1] ?? '', 'base64').toString('utf8'),
+          );
+          baselineMap = JSON.parse(
+            Buffer.from(baseMatch?.[1] ?? '', 'base64').toString('utf8'),
+          );
+        }
+
+        expect(rawMap.version).toBe(3);
+        expect(rawMap.sources.length).toBeGreaterThan(0);
+
+        const actualMappings = decodeVlqMappings(rawMap.mappings);
+        const baselineMappings = decodeVlqMappings(baselineMap.mappings);
+        expect(actualMappings.length).toBeGreaterThan(0);
+        expect(actualMappings).toEqual(baselineMappings);
+
+        // 末尾の export 削除後も全関数本体のマッピング位置が生成コード範囲内に一致していること
+        const actualLines = actualChunk.code.split('\n');
+        const firstBodyMapping = actualMappings.find(
+          (m) => m.originalLine === 1,
+        );
+        expect(firstBodyMapping).toBeDefined();
+        expect(
+          actualLines[firstBodyMapping?.generatedLine ?? 0]?.length,
+        ).toBeGreaterThan(firstBodyMapping?.generatedColumn ?? 0);
+      }
+    }
   });
 
   it('文字列中の "export {" を破損せず末尾の export 宣言のみ削除する（通常・minify・Rolldown実バンドル）', async () => {
@@ -117,18 +333,10 @@ describe('removeExportPlugin', () => {
       const bundle = await rolldown({
         input: 'virtual:entry',
         plugins: [
-          {
-            name: 'virtual-entry',
-            resolveId(id) {
-              if (id === 'virtual:entry') return id;
-            },
-            load(id) {
-              if (id === 'virtual:entry') {
-                return 'export const msg = "こんにちは🚀export {";';
-              }
-            },
-          },
-          removeExportPlugin('out.js'),
+          createVirtualPlugin({
+            'virtual:entry': 'export const msg = "こんにちは🚀export {";',
+          }),
+          removeExportPlugin(),
         ],
       });
       const { output } = await bundle.generate({
@@ -147,18 +355,10 @@ describe('removeExportPlugin', () => {
       const bundle = await rolldown({
         input: 'virtual:entry',
         plugins: [
-          {
-            name: 'virtual-entry',
-            resolveId(id) {
-              if (id === 'virtual:entry') return id;
-            },
-            load(id) {
-              if (id === 'virtual:entry') {
-                return 'const foo = 1; export { foo as "a}b" };';
-              }
-            },
-          },
-          removeExportPlugin('out.js'),
+          createVirtualPlugin({
+            'virtual:entry': 'const foo = 1; export { foo as "a}b" };',
+          }),
+          removeExportPlugin(),
         ],
       });
       const { output } = await bundle.generate({
@@ -169,6 +369,154 @@ describe('removeExportPlugin', () => {
       expect(output[0].code).not.toContain('export');
       expect(() => new Function(output[0].code)).not.toThrow();
     }
+  });
+
+  it('末尾のライセンスコメント（footer 含む）と隣接する export をコメント非破壊で削除する', async () => {
+    for (const minify of [false, true]) {
+      const bundle = await rolldown({
+        input: 'virtual:entry',
+        plugins: [
+          createVirtualPlugin({
+            'virtual:entry':
+              '/*! @license MIT */\nexport function hello() { return "hi"; }',
+          }),
+          removeExportPlugin(),
+        ],
+      });
+      const { output } = await bundle.generate({
+        entryFileNames: 'out.js',
+        footer: '/*! @license Footer */',
+        minify,
+      });
+
+      expect(output[0].code).toContain('@license MIT');
+      expect(output[0].code).toContain('@license Footer');
+      expect(output[0].code).not.toMatch(/export\s*\{/);
+      expect(() => new Function(output[0].code)).not.toThrow();
+    }
+  });
+
+  it('連続する複数の末尾 export 文を AST 経路・フォールバック経路ともにすべて削除する', () => {
+    const astBundle = {
+      'out.js': {
+        type: 'chunk',
+        isEntry: true,
+        code: 'const a = 1;\nconst b = 2;\nexport { a };\nexport { b };\n',
+      },
+    };
+    const plugin = removeExportPlugin();
+    // 簡易 AST モック（Rolldown/Rollup の this.parse と同じ構造）
+    const mockContext = {
+      parse(code: string) {
+        const idx1 = code.indexOf('export { a };');
+        const idx2 = code.indexOf('export { b };');
+        return {
+          body: [
+            { type: 'VariableDeclaration', start: 0, end: 12 },
+            { type: 'VariableDeclaration', start: 13, end: 25 },
+            {
+              type: 'ExportNamedDeclaration',
+              start: idx1,
+              end: idx1 + 'export { a };'.length,
+              declaration: null,
+              source: null,
+            },
+            {
+              type: 'ExportNamedDeclaration',
+              start: idx2,
+              end: idx2 + 'export { b };'.length,
+              declaration: null,
+              source: null,
+            },
+          ],
+        };
+      },
+    };
+    plugin.generateBundle.call(mockContext, {}, astBundle);
+    expect(astBundle['out.js'].code).toBe('const a = 1;\nconst b = 2;\n');
+
+    // フォールバック経路（通常 & minify & ライセンスコメント隣接）
+    const scanCases = [
+      {
+        input: 'const a = 1;\nconst b = 2;\nexport { a };\nexport { b };\n',
+        expected: 'const a = 1;\nconst b = 2;\n',
+      },
+      {
+        input: 'const a=1,b=2;export{a};export{b};',
+        expected: 'const a=1,b=2;',
+      },
+      {
+        input: 'const a = 1;\n  export { a };\n/*! @license MIT */\n',
+        expected: 'const a = 1;\n/*! @license MIT */\n',
+      },
+      {
+        input: 'const a = 1;\n/*! @license MIT */\nexport { a };',
+        expected: 'const a = 1;\n/*! @license MIT */',
+      },
+    ];
+    for (const { input, expected } of scanCases) {
+      const chunk = { code: input };
+      plugin.generateBundle({}, { 'out.js': chunk });
+      expect(chunk.code).toBe(expected);
+    }
+  });
+
+  it('再エクスポート（export ... from）や export default は誤って削除しない', () => {
+    const plugin = removeExportPlugin();
+    const cases = [
+      {
+        code: 'export { foo } from "./dep.js";',
+        node: {
+          type: 'ExportNamedDeclaration',
+          start: 0,
+          end: 31,
+          declaration: null,
+          source: { type: 'Literal', value: './dep.js' },
+        },
+      },
+      {
+        code: 'export * from "./dep.js";',
+        node: {
+          type: 'ExportAllDeclaration',
+          start: 0,
+          end: 25,
+          source: { type: 'Literal', value: './dep.js' },
+        },
+      },
+      {
+        code: 'export default function main() {}',
+        node: {
+          type: 'ExportDefaultDeclaration',
+          start: 0,
+          end: 33,
+        },
+      },
+    ];
+
+    for (const { code, node } of cases) {
+      const chunk = { type: 'chunk', isEntry: true, code };
+      const ctx = {
+        parse: () => ({ body: [node] }),
+      };
+      plugin.generateBundle.call(ctx, {}, { 'out.js': chunk });
+      expect(chunk.code).toBe(code);
+    }
+  });
+
+  it('this.parse が例外を投げた場合はフォールバックスキャナで安全に export を削除する', () => {
+    const chunk = {
+      type: 'chunk',
+      isEntry: true,
+      code: 'const a = 1;\nexport { a };\n',
+    };
+    const ctx = {
+      parse() {
+        throw new SyntaxError('Unexpected token');
+      },
+    };
+    const plugin = removeExportPlugin();
+    plugin.generateBundle.call(ctx, {}, { 'out.js': chunk });
+    expect(chunk.code).toBe('const a = 1;\n');
   });
 
   it('フォールバック経路でも文字列中の "export {" や旧 //#endregion 形式を保持して末尾 export を削除する', () => {
@@ -209,7 +557,7 @@ describe('removeExportPlugin', () => {
         code: input,
         fileName: 'out.js',
       } as any;
-      const plugin = removeExportPlugin('out.js');
+      const plugin = removeExportPlugin({ target: 'out.js' });
       plugin.generateBundle({}, { 'out.js': chunk });
       expect(chunk.code).toBe(expected);
     }
@@ -219,18 +567,8 @@ describe('removeExportPlugin', () => {
     const bundle = await rolldown({
       input: 'virtual:entry',
       plugins: [
-        {
-          name: 'virtual-entry',
-          resolveId(id) {
-            if (id === 'virtual:entry') return id;
-          },
-          load(id) {
-            if (id === 'virtual:entry') {
-              return 'export const a = 1;';
-            }
-          },
-        },
-        removeExportPlugin('out.js'),
+        createVirtualPlugin({ 'virtual:entry': 'export const a = 1;' }),
+        removeExportPlugin(),
       ],
     });
     const { output } = await bundle.generate({
@@ -243,14 +581,205 @@ describe('removeExportPlugin', () => {
     expect(output[0].code).toContain('return;');
   });
 
-  it('対象のチャンクが見つからない場合はエラーログを出して処理を中断する', () => {
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const outputBundle = {};
+  describe('onMissing オプションと PluginContext 連携', () => {
+    it('デフォルト（warn）では Rolldown の onwarn に警告が渡り console.error は呼ばれない', async () => {
+      const warnings: string[] = [];
+      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    const plugin = removeExportPlugin('missing.js');
-    plugin.generateBundle({}, outputBundle);
+      const bundle = await rolldown({
+        input: 'virtual:entry',
+        onwarn(warning) {
+          warnings.push(warning.message);
+        },
+        plugins: [
+          createVirtualPlugin({
+            'virtual:entry': 'export function foo() { return 1; }',
+          }),
+          removeExportPlugin({ target: 'missing.js' }),
+        ],
+      });
+      const { output } = await bundle.generate({ entryFileNames: 'out.js' });
 
-    expect(errorSpy).toHaveBeenCalledWith('chunk not found: missing.js');
-    errorSpy.mockRestore();
+      expect(
+        warnings.some((m) => m.includes('chunk not found: missing.js')),
+      ).toBe(true);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(output[0].code).toContain('export {');
+      errorSpy.mockRestore();
+    });
+
+    it('onMissing: "error" では Rolldown のビルドが失敗する', async () => {
+      const bundle = await rolldown({
+        input: 'virtual:entry',
+        plugins: [
+          createVirtualPlugin({
+            'virtual:entry': 'export function foo() { return 1; }',
+          }),
+          removeExportPlugin({ target: 'missing.js', onMissing: 'error' }),
+        ],
+      });
+
+      await expect(
+        bundle.generate({ entryFileNames: 'out.js' }),
+      ).rejects.toThrow(/chunk not found: missing\.js/);
+    });
+
+    it('onMissing: "ignore" では警告もエラーも出さず通過する', async () => {
+      const warnings: string[] = [];
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      const bundle = await rolldown({
+        input: 'virtual:entry',
+        onwarn(warning) {
+          warnings.push(warning.message);
+        },
+        plugins: [
+          createVirtualPlugin({
+            'virtual:entry': 'export function foo() { return 1; }',
+          }),
+          removeExportPlugin({ target: 'missing.js', onMissing: 'ignore' }),
+        ],
+      });
+      await bundle.generate({ entryFileNames: 'out.js' });
+
+      expect(warnings).toHaveLength(0);
+      expect(warnSpy).not.toHaveBeenCalled();
+      warnSpy.mockRestore();
+    });
+
+    it('バンドラコンテキスト外およびプロトタイプキー指定・空バンドル時も onMissing に従って動作する', () => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+      // デフォルト（warn）+ target 未発見
+      removeExportPlugin({ target: 'missing.js' }).generateBundle({}, {});
+      expect(warnSpy).toHaveBeenCalledWith('chunk not found: missing.js');
+
+      // プロトタイプ上のキー（toString）を誤検出しない
+      warnSpy.mockClear();
+      removeExportPlugin({ target: 'toString' }).generateBundle({}, {});
+      expect(warnSpy).toHaveBeenCalledWith('chunk not found: toString');
+
+      // target 省略時、エントリチャンクが 0 件（アセットのみ）
+      warnSpy.mockClear();
+      removeExportPlugin().generateBundle(
+        {},
+        { 'style.css': { type: 'asset', source: 'body{}' } },
+      );
+      expect(warnSpy).toHaveBeenCalledWith(
+        'no entry chunk found in output bundle',
+      );
+
+      // error フォールバック
+      const errorOptions: RemoveExportPluginOptions = {
+        target: 'missing.js',
+        onMissing: 'error' satisfies OnMissingBehavior,
+      };
+      expect(() =>
+        removeExportPlugin(errorOptions).generateBundle({}, {}),
+      ).toThrow('chunk not found: missing.js');
+
+      // ignore
+      warnSpy.mockClear();
+      removeExportPlugin({ onMissing: 'ignore' }).generateBundle({}, {});
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      warnSpy.mockRestore();
+    });
+  });
+
+  describe('Rollup 互換テスト', () => {
+    it('Rollup 実バンドルでゼロコンフィグ・sourcemap・onMissing が正しく動作する', async () => {
+      const bundle = await rollup({
+        input: 'virtual:entry',
+        plugins: [
+          createVirtualPlugin({
+            'virtual:entry':
+              'export function greet(name) { return "Hello, " + name; }',
+          }),
+          removeExportPlugin(),
+        ],
+      });
+      const { output } = await bundle.generate({
+        format: 'es',
+        entryFileNames: 'out.js',
+        sourcemap: true,
+      });
+
+      const chunk = output[0];
+      expect(chunk.code).toContain('function greet(name)');
+      expect(chunk.code).not.toMatch(/export\s*\{/);
+      expect(chunk.code).toContain('//# sourceMappingURL=out.js.map');
+      expect(chunk.map?.version).toBe(3);
+
+      // Rollup の onwarn 連携
+      const warnings: string[] = [];
+      const warnBundle = await rollup({
+        input: 'virtual:entry',
+        onwarn(warning) {
+          warnings.push(warning.message);
+        },
+        plugins: [
+          createVirtualPlugin({ 'virtual:entry': 'export const x = 1;' }),
+          removeExportPlugin({ target: 'nope.js' }),
+        ],
+      });
+      await warnBundle.generate({ format: 'es', entryFileNames: 'out.js' });
+      expect(warnings.some((m) => m.includes('chunk not found: nope.js'))).toBe(
+        true,
+      );
+
+      // Rollup の this.error 連携
+      const errBundle = await rollup({
+        input: 'virtual:entry',
+        plugins: [
+          createVirtualPlugin({ 'virtual:entry': 'export const x = 1;' }),
+          removeExportPlugin({ target: 'nope.js', onMissing: 'error' }),
+        ],
+      });
+      await expect(
+        errBundle.generate({ format: 'es', entryFileNames: 'out.js' }),
+      ).rejects.toThrow(/chunk not found: nope\.js/);
+    });
+  });
+
+  it('rolldown / rollup の型定義が存在しない skipLibCheck: false 環境でも型チェックが通る', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'rpre-typecheck-'));
+    try {
+      const srcPath = resolve(process.cwd(), 'src/index.ts');
+      writeFileSync(
+        join(tempDir, 'consumer.ts'),
+        [
+          `import { removeExportPlugin, type RemoveExportPlugin, type RemoveExportPluginOptions } from ${JSON.stringify(srcPath)};`,
+          'const opts: RemoveExportPluginOptions = { target: "app.js", onMissing: "warn" };',
+          'const p1: RemoveExportPlugin = removeExportPlugin();',
+          'const p2: RemoveExportPlugin = removeExportPlugin(opts);',
+          'void p1; void p2;',
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(tempDir, 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: {
+            target: 'ES2022',
+            module: 'ESNext',
+            moduleResolution: 'bundler',
+            allowImportingTsExtensions: true,
+            strict: true,
+            skipLibCheck: false,
+            noEmit: true,
+            types: [],
+            lib: ['ES2022'],
+          },
+          files: ['consumer.ts'],
+        }),
+      );
+
+      const tscBin = resolve(process.cwd(), 'node_modules/.bin/tsc');
+      execFileSync(tscBin, ['-p', join(tempDir, 'tsconfig.json')], {
+        stdio: 'pipe',
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
   });
 });

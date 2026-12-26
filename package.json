@@ -43,7 +43,7 @@
     "dist"
   ],
   "engines": {
-    "node": "^20.19.0 || >=22.12.0"
+    "node": ">=22.12.0"
   },
   "scripts": {
     "build": "tsdown",
@@ -55,10 +55,14 @@
     "prepublishOnly": "pnpm run ci"
   },
   "peerDependencies": {
-    "rolldown": "^1.0.0"
+    "rolldown": "^1.0.0",
+    "rollup": "^4.0.0 || ^5.0.0"
   },
   "peerDependenciesMeta": {
     "rolldown": {
+      "optional": true
+    },
+    "rollup": {
       "optional": true
     }
   },
@@ -66,10 +70,10 @@
     "@biomejs/biome": "^2.6.12",
     "@types/node": "^26.6.12",
     "publint": "^0.3.25",
-    "rolldown": "^1.5.1",
+    "rolldown": "^1.6.0",
+    "rollup": "^5.2.1",
     "tsdown": "^0.23.11",
     "typescript": "^7.1.2",
-    "vite": "^8.4.5",
     "vitest": "^5.1.2"
   },
   "packageManager": "pnpm@12.30.1"
