@@ -954,58 +954,59 @@ describe('removeExportPlugin', () => {
       // 2. ビルド済み公開宣言（dist/index.d.mts / dist/index.d.cts）を隔離パッケージとして配置して検証
       const dtsEsm = resolve(process.cwd(), 'dist/index.d.mts');
       const dtsCjs = resolve(process.cwd(), 'dist/index.d.cts');
-      if (existsSync(dtsEsm) && existsSync(dtsCjs)) {
-        const pkgDir = join(
-          tempDir,
-          'node_modules',
-          'rolldown-plugin-remove-export',
-        );
-        mkdirSync(join(pkgDir, 'dist'), { recursive: true });
-        copyFileSync(
-          resolve(process.cwd(), 'package.json'),
-          join(pkgDir, 'package.json'),
-        );
-        copyFileSync(dtsEsm, join(pkgDir, 'dist', 'index.d.mts'));
-        copyFileSync(dtsCjs, join(pkgDir, 'dist', 'index.d.cts'));
+      expect(existsSync(dtsEsm)).toBe(true);
+      expect(existsSync(dtsCjs)).toBe(true);
 
-        writeFileSync(
-          join(tempDir, 'consumer-esm.mts'),
-          [
-            'import { removeExportPlugin, type OnMissingBehavior, type RemoveExportPlugin, type RemoveExportPluginOptions } from "rolldown-plugin-remove-export";',
-            'const mode: OnMissingBehavior = "error";',
-            'const opts: RemoveExportPluginOptions = { target: "app.js", onMissing: mode };',
-            'const p: RemoveExportPlugin = removeExportPlugin(opts);',
-            'void p;',
-          ].join('\n'),
-        );
-        writeFileSync(
-          join(tempDir, 'consumer-cjs.cts'),
-          [
-            'import { removeExportPlugin, type RemoveExportPlugin } from "rolldown-plugin-remove-export";',
-            'const p: RemoveExportPlugin = removeExportPlugin();',
-            'void p;',
-          ].join('\n'),
-        );
-        writeFileSync(
-          join(tempDir, 'tsconfig.dist.json'),
-          JSON.stringify({
-            compilerOptions: {
-              target: 'ES2022',
-              module: 'Node16',
-              moduleResolution: 'Node16',
-              strict: true,
-              skipLibCheck: false,
-              noEmit: true,
-              types: [],
-              lib: ['ES2022'],
-            },
-            files: ['consumer-esm.mts', 'consumer-cjs.cts'],
-          }),
-        );
-        execFileSync(tscBin, ['-p', join(tempDir, 'tsconfig.dist.json')], {
-          stdio: 'pipe',
-        });
-      }
+      const pkgDir = join(
+        tempDir,
+        'node_modules',
+        'rolldown-plugin-remove-export',
+      );
+      mkdirSync(join(pkgDir, 'dist'), { recursive: true });
+      copyFileSync(
+        resolve(process.cwd(), 'package.json'),
+        join(pkgDir, 'package.json'),
+      );
+      copyFileSync(dtsEsm, join(pkgDir, 'dist', 'index.d.mts'));
+      copyFileSync(dtsCjs, join(pkgDir, 'dist', 'index.d.cts'));
+
+      writeFileSync(
+        join(tempDir, 'consumer-esm.mts'),
+        [
+          'import { removeExportPlugin, type OnMissingBehavior, type RemoveExportPlugin, type RemoveExportPluginOptions } from "rolldown-plugin-remove-export";',
+          'const mode: OnMissingBehavior = "error";',
+          'const opts: RemoveExportPluginOptions = { target: "app.js", onMissing: mode };',
+          'const p: RemoveExportPlugin = removeExportPlugin(opts);',
+          'void p;',
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(tempDir, 'consumer-cjs.cts'),
+        [
+          'import { removeExportPlugin, type RemoveExportPlugin } from "rolldown-plugin-remove-export";',
+          'const p: RemoveExportPlugin = removeExportPlugin();',
+          'void p;',
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(tempDir, 'tsconfig.dist.json'),
+        JSON.stringify({
+          compilerOptions: {
+            target: 'ES2022',
+            module: 'Node16',
+            moduleResolution: 'Node16',
+            strict: true,
+            skipLibCheck: false,
+            noEmit: true,
+            types: [],
+            lib: ['ES2022'],
+          },
+          files: ['consumer-esm.mts', 'consumer-cjs.cts'],
+        }),
+      );
+      execFileSync(tscBin, ['-p', join(tempDir, 'tsconfig.dist.json')], {
+        stdio: 'pipe',
+      });
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

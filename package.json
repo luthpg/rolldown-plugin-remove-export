@@ -50,8 +50,8 @@
     "check": "biome check --write src/ tests/",
     "lint": "biome ci src/ tests/",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "ci": "pnpm run lint && pnpm run typecheck && pnpm run build && pnpm run test",
+    "test": "pnpm run build && vitest run",
+    "ci": "pnpm run lint && pnpm run typecheck && pnpm run test",
     "prepublishOnly": "pnpm run ci"
   },
   "peerDependencies": {
