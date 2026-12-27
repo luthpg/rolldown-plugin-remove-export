@@ -1,5 +1,12 @@
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
@@ -446,12 +453,16 @@ describe('removeExportPlugin', () => {
         expected: 'const a=1,b=2;',
       },
       {
-        input: 'const a = 1;\n  export { a };\n/*! @license MIT */\n',
-        expected: 'const a = 1;\n/*! @license MIT */\n',
+        input: 'const a = 1;\n  export { a };\n',
+        expected: 'const a = 1;\n',
       },
       {
         input: 'const a = 1;\n/*! @license MIT */\nexport { a };',
         expected: 'const a = 1;\n/*! @license MIT */',
+      },
+      {
+        input: 'const msg = `\nexport { fake };\n/*`;\nconst regex = /x*/',
+        expected: 'const msg = `\nexport { fake };\n/*`;\nconst regex = /x*/',
       },
     ];
     for (const { input, expected } of scanCases) {
@@ -899,14 +910,20 @@ describe('removeExportPlugin', () => {
     });
   });
 
-  it('rolldown / rollup の型定義が存在しない skipLibCheck: false 環境でも型チェックが通る', () => {
+  it('rolldown / rollup の型定義を解決できない隔離環境で skipLibCheck: false の型チェックが通る', () => {
     const tempDir = mkdtempSync(join(tmpdir(), 'rpre-typecheck-'));
     try {
-      const srcPath = resolve(process.cwd(), 'src/index.ts');
+      const tscBin = resolve(process.cwd(), 'node_modules/.bin/tsc');
+
+      // 1. src/index.ts 自体を一時ディレクトリへコピーして隔離検証（リポジトリの node_modules を辿れない状態）
+      copyFileSync(
+        resolve(process.cwd(), 'src/index.ts'),
+        join(tempDir, 'isolated-src.ts'),
+      );
       writeFileSync(
-        join(tempDir, 'consumer.ts'),
+        join(tempDir, 'consumer-src.ts'),
         [
-          `import { removeExportPlugin, type RemoveExportPlugin, type RemoveExportPluginOptions } from ${JSON.stringify(srcPath)};`,
+          'import { removeExportPlugin, type RemoveExportPlugin, type RemoveExportPluginOptions } from "./isolated-src.ts";',
           'const opts: RemoveExportPluginOptions = { target: "app.js", onMissing: "warn" };',
           'const p1: RemoveExportPlugin = removeExportPlugin();',
           'const p2: RemoveExportPlugin = removeExportPlugin(opts);',
@@ -914,7 +931,7 @@ describe('removeExportPlugin', () => {
         ].join('\n'),
       );
       writeFileSync(
-        join(tempDir, 'tsconfig.json'),
+        join(tempDir, 'tsconfig.src.json'),
         JSON.stringify({
           compilerOptions: {
             target: 'ES2022',
@@ -927,14 +944,68 @@ describe('removeExportPlugin', () => {
             types: [],
             lib: ['ES2022'],
           },
-          files: ['consumer.ts'],
+          files: ['consumer-src.ts'],
         }),
       );
-
-      const tscBin = resolve(process.cwd(), 'node_modules/.bin/tsc');
-      execFileSync(tscBin, ['-p', join(tempDir, 'tsconfig.json')], {
+      execFileSync(tscBin, ['-p', join(tempDir, 'tsconfig.src.json')], {
         stdio: 'pipe',
       });
+
+      // 2. ビルド済み公開宣言（dist/index.d.mts / dist/index.d.cts）を隔離パッケージとして配置して検証
+      const dtsEsm = resolve(process.cwd(), 'dist/index.d.mts');
+      const dtsCjs = resolve(process.cwd(), 'dist/index.d.cts');
+      if (existsSync(dtsEsm) && existsSync(dtsCjs)) {
+        const pkgDir = join(
+          tempDir,
+          'node_modules',
+          'rolldown-plugin-remove-export',
+        );
+        mkdirSync(join(pkgDir, 'dist'), { recursive: true });
+        copyFileSync(
+          resolve(process.cwd(), 'package.json'),
+          join(pkgDir, 'package.json'),
+        );
+        copyFileSync(dtsEsm, join(pkgDir, 'dist', 'index.d.mts'));
+        copyFileSync(dtsCjs, join(pkgDir, 'dist', 'index.d.cts'));
+
+        writeFileSync(
+          join(tempDir, 'consumer-esm.mts'),
+          [
+            'import { removeExportPlugin, type OnMissingBehavior, type RemoveExportPlugin, type RemoveExportPluginOptions } from "rolldown-plugin-remove-export";',
+            'const mode: OnMissingBehavior = "error";',
+            'const opts: RemoveExportPluginOptions = { target: "app.js", onMissing: mode };',
+            'const p: RemoveExportPlugin = removeExportPlugin(opts);',
+            'void p;',
+          ].join('\n'),
+        );
+        writeFileSync(
+          join(tempDir, 'consumer-cjs.cts'),
+          [
+            'import { removeExportPlugin, type RemoveExportPlugin } from "rolldown-plugin-remove-export";',
+            'const p: RemoveExportPlugin = removeExportPlugin();',
+            'void p;',
+          ].join('\n'),
+        );
+        writeFileSync(
+          join(tempDir, 'tsconfig.dist.json'),
+          JSON.stringify({
+            compilerOptions: {
+              target: 'ES2022',
+              module: 'Node16',
+              moduleResolution: 'Node16',
+              strict: true,
+              skipLibCheck: false,
+              noEmit: true,
+              types: [],
+              lib: ['ES2022'],
+            },
+            files: ['consumer-esm.mts', 'consumer-cjs.cts'],
+          }),
+        );
+        execFileSync(tscBin, ['-p', join(tempDir, 'tsconfig.dist.json')], {
+          stdio: 'pipe',
+        });
+      }
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

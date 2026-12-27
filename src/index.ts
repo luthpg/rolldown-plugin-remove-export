@@ -152,13 +152,6 @@ function findCodeEndBeforeTrailingTrivia(code: string): number {
       end = lineStart;
       continue;
     }
-    if (end >= 2 && code[end - 2] === '*' && code[end - 1] === '/') {
-      const commentStart = code.lastIndexOf('/*', end - 2);
-      if (commentStart !== -1 && isValidStatementStart(code, commentStart)) {
-        end = commentStart;
-        continue;
-      }
-    }
     break;
   }
   return end;
