@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [24, 26]
+        node-version: [22, 24, 26]
 
     steps:
       - name: Checkout
@@ -61,7 +61,8 @@ jobs:
           PACK_JSON="$(npm pack --dry-run --json --ignore-scripts)"
           node -e '
             const data = JSON.parse(process.argv[1]);
-            const files = data[0].files.map((f) => f.path);
+            const entry = Array.isArray(data) ? data[0] : Object.values(data)[0];
+            const files = entry.files.map((f) => f.path);
             const forbidden = files.filter((p) =>
               p === "AGENTS.md" ||
               p.startsWith(".ai/") ||

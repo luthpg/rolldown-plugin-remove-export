@@ -74,11 +74,15 @@ jobs:
       - name: Run CI checks
         run: pnpm run ci
 
-      - name: Verify playground build
+      - name: Verify playground build and typecheck
         run: |
           pnpm --filter playground build
           grep -q "function myFunction()" playground/dist/out.js
-          ! grep -q "export " playground/dist/out.js
+          if grep -q "export " playground/dist/out.js; then
+            echo "Error: 'export ' found in playground/dist/out.js" >&2
+            exit 1
+          fi
+          pnpm --filter playground typecheck
 
       - name: Publish to npm
         env:

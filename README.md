@@ -46,7 +46,7 @@ export default defineConfig({
   output: {
     file: 'dist/out.js',
   },
-  plugins: [removeExportPlugin('out.js')],
+  plugins: [removeExportPlugin()],
 });
 ```
 
@@ -73,21 +73,49 @@ function myFunction() {
 
 ## API
 
-### `removeExportPlugin(outputFileName)`
+### `removeExportPlugin(options?)`
 
-Creates a Rolldown plugin that strips the trailing `export { ... };` statement from the specified output chunk.
+Creates a Rolldown/Rollup plugin that strips trailing `export { ... };` statements from ESM output chunks.
 
-| Parameter | Type | Required | Description |
+| Option | Type | Default | Description |
 | --- | --- | --- | --- |
-| `outputFileName` | `string` | Yes | The output chunk file name in the bundle (e.g. `'out.js'` when `output.file` is `'dist/out.js'`). |
+| `target` | `string` | `undefined` | Specific output chunk file name relative to the output directory (e.g. `'out.js'`). When omitted, all entry chunks (`type === 'chunk' && isEntry`) in the bundle are processed automatically while preserving shared chunks and assets. |
+| `onMissing` | `'warn' \| 'error' \| 'ignore'` | `'warn'` | Action to take when the specified `target` chunk (or any entry chunk when `target` is omitted) is not found in `outputBundle`. Uses the bundler's `this.warn()` / `this.error()` hook context. |
 
-**Returns:** `RemoveExportPlugin` (compatible with Rolldown and Rollup `Plugin`)
+**Returns:** `RemoveExportPlugin` (structurally compatible with Rolldown and Rollup `Plugin`, with no external type dependencies — works with `skipLibCheck: false` even when `rolldown` / `rollup` types are not installed).
 
-#### Notes
+#### Targeting a specific chunk
 
-- Pass the chunk's file name relative to the output directory (e.g. `'out.js'`), not the full path (`'dist/out.js'`).
-- Works with standard ESM output, minified bundles (`minify: true`), and sourcemaps (`sourcemap: true`, preserving `//# sourceMappingURL=...`).
-- If the specified chunk is not found in `outputBundle`, an error is logged via `console.error` and the bundle is left unchanged.
+When bundling multiple entries and only a specific output chunk should have its trailing `export` removed:
+
+```ts
+plugins: [removeExportPlugin({ target: 'out.js', onMissing: 'error' })]
+```
+
+#### Behavior Notes
+
+- Works with standard ESM output, minified bundles (`minify: true`), external/inline sourcemaps (`sourcemap: true` / `'inline'`, preserving `//# sourceMappingURL=...` and SourceMap v3 mappings), quoted export names, consecutive trailing `export { ... };` statements, and adjacent license comments.
+- Non-ESM output formats (such as `cjs`, `iife`, `umd`) are skipped without parsing.
+- Re-exports (`export { x } from '...'`, `export * from '...'`) and `export default` declarations are left untouched.
+
+## Migration from v0.1.x
+
+- **Zero-config default:** Replace `removeExportPlugin('out.js')` with `removeExportPlugin()`. If you need to restrict removal to a single chunk name, pass `removeExportPlugin({ target: 'out.js' })`.
+- **Bundler-native diagnostics:** Missing chunks now report through Rollup/Rolldown's `this.warn()` (configurable via `onMissing: 'warn' | 'error' | 'ignore'`) instead of calling `console.error()`.
+- **Node.js requirement:** Minimum supported Node.js version is now `>= 22.12.0` (Node.js 20 is EOL).
+
+## Requirements & Compatibility
+
+- **Node.js:** `>= 22.12.0`
+- **Rolldown:** `^1.0.0` (verified with `1.6.x`)
+- **Rollup:** `^4.0.0 || ^5.0.0` (verified with `5.2.x`)
+
+## SemVer & Scope Policy
+
+This package follows [Semantic Versioning 2.0.0](https://semver.org/):
+
+- **Stable v1 contract:** `removeExportPlugin(options?)`, the external-type-free `RemoveExportPlugin` / `RemoveExportPluginOptions` / `OnMissingBehavior` types, and trailing local `export { ... };` removal across ESM / `minify` / `sourcemap` / license-comment / string-literal edge cases.
+- **Out of scope for v1:** Stripping inline `export` keywords from `export default` or `export function foo()` declarations.
 
 ## Development
 
@@ -104,7 +132,7 @@ pnpm run typecheck
 # Run tests with Vitest
 pnpm run test
 
-# Build the library
+# Build the library (including publint check)
 pnpm run build
 
 # Run all CI checks (lint, typecheck, test, build)

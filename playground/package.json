@@ -10,7 +10,7 @@
     "rolldown-plugin-remove-export": "workspace:*"
   },
   "devDependencies": {
-    "rolldown": "^1.4.0",
-    "typescript": "^5.9.3"
+    "rolldown": "^1.6.0",
+    "typescript": "^7.1.2"
   }
 }
